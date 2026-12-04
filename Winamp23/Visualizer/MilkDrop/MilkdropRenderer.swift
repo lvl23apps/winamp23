@@ -23,6 +23,12 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
     private var wavePipeline: MTLRenderPipelineState!
     private var presentPipeline: MTLRenderPipelineState!
 
+    private let drawableFormat: MTLPixelFormat
+    private var compSampler: MTLSamplerState?
+    /// Runtime-compiled composite pipelines, keyed by preset identity (nil = no
+    /// comp shader, or it failed to translate/compile → use the gamma present).
+    private var compPipelineCache: [ObjectIdentifier: MTLRenderPipelineState?] = [:]
+
     // Ping-pong accumulation textures (rgba16Float).
     private var feedback: [MTLTexture] = []
     private var currentIndex = 0
@@ -49,9 +55,39 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         self.controller = controller
         self.device = device
         self.commandQueue = queue
+        self.drawableFormat = pixelFormat
         super.init()
         buildPipelines(library: library, drawableFormat: pixelFormat)
         buildMeshIndices()
+
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.sAddressMode = .clampToEdge
+        samplerDesc.tAddressMode = .clampToEdge
+        compSampler = device.makeSamplerState(descriptor: samplerDesc)
+    }
+
+    /// Returns the runtime-compiled composite pipeline for a preset (compiled
+    /// once, then cached), or nil to use the built-in gamma present.
+    private func compPipeline(for preset: MilkdropPreset) -> MTLRenderPipelineState? {
+        let key = ObjectIdentifier(preset)
+        if let cached = compPipelineCache[key] { return cached }
+        guard !preset.compShaderSource.isEmpty else { compPipelineCache[key] = .some(nil); return nil }
+
+        let source = ShaderTranslator.translateComp(preset.compShaderSource)
+        let pipeline: MTLRenderPipelineState? = {
+            guard let lib = try? device.makeLibrary(source: source, options: nil),
+                  let vfn = lib.makeFunction(name: "comp_vertex_dynamic"),
+                  let ffn = lib.makeFunction(name: "comp_fragment_dynamic") else { return nil }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vfn
+            desc.fragmentFunction = ffn
+            desc.colorAttachments[0].pixelFormat = drawableFormat
+            return try? device.makeRenderPipelineState(descriptor: desc)
+        }()
+        compPipelineCache[key] = .some(pipeline)
+        return pipeline
     }
 
     var metalDevice: MTLDevice { device }
@@ -184,14 +220,27 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
             enc.endEncoding()
         }
 
-        // Pass 3: present the target to the drawable.
+        // Pass 3: composite to the drawable — the preset's comp shader if it
+        // translated/compiled, otherwise the built-in gamma present.
         if let pass = view.currentRenderPassDescriptor,
            let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
-            enc.setRenderPipelineState(presentPipeline)
-            enc.setFragmentTexture(target, index: 0)
-            var gamma = Float(preset.gamma)
-            enc.setFragmentBytes(&gamma, length: MemoryLayout<Float>.stride, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            if let compPipeline = compPipeline(for: preset), let compSampler {
+                enc.setRenderPipelineState(compPipeline)
+                enc.setFragmentTexture(target, index: 0)
+                enc.setFragmentSamplerState(compSampler, index: 0)
+                var uniforms = compUniforms(view: view, preset: preset, audio: audio,
+                                            time: time, fps: 1.0 / dt)
+                uniforms.withUnsafeBytes {
+                    enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
+                }
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            } else {
+                enc.setRenderPipelineState(presentPipeline)
+                enc.setFragmentTexture(target, index: 0)
+                var gamma = Float(preset.gamma)
+                enc.setFragmentBytes(&gamma, length: MemoryLayout<Float>.stride, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
             enc.endEncoding()
         }
 
@@ -216,6 +265,28 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         }
         buffer.contents().copyMemory(from: meshVertices,
                                      byteCount: meshVertices.count * MemoryLayout<SIMD4<Float>>.stride)
+    }
+
+    /// Packs the composite-shader uniforms (13 float4s matching the MSL struct).
+    private func compUniforms(view: MTKView, preset: MilkdropPreset,
+                              audio: (bass: Float, mid: Float, treb: Float, wave: [Float], preset: MilkdropPreset),
+                              time: Double, fps: Double) -> [SIMD4<Float>] {
+        let w = Float(view.drawableSize.width)
+        let h = Float(view.drawableSize.height)
+        let ax: Float = w > h ? w / h : 1
+        let ay: Float = h > w ? h / w : 1
+        let q = preset.qValues()
+        var out: [SIMD4<Float>] = [
+            SIMD4(Float(time), Float(fps), Float(frameCount), 0),
+            SIMD4(audio.bass, audio.mid, audio.treb, 0),
+            SIMD4(audio.bass, audio.mid, audio.treb, 0), // no separate attack yet
+            SIMD4(w, h, w == 0 ? 0 : 1 / w, h == 0 ? 0 : 1 / h),
+            SIMD4(ax, ay, 1 / ax, 1 / ay),
+        ]
+        for i in 0..<8 {
+            out.append(SIMD4(q[i * 4], q[i * 4 + 1], q[i * 4 + 2], q[i * 4 + 3]))
+        }
+        return out
     }
 
     /// Builds the waveform line vertices (clip space) into a reused buffer.

@@ -26,6 +26,10 @@ final class MilkdropPreset {
     /// fGammaAdj — a final brightness multiply in the composite pass.
     let gamma: Double
 
+    /// Raw HLSL (empty for MilkDrop-1 presets).
+    let warpShaderSource: String
+    let compShaderSource: String
+
     // Base (per-frame initial) values of the motion variables.
     private let base: Motion
     // The motion values produced by the most recent per_frame run.
@@ -33,6 +37,7 @@ final class MilkdropPreset {
 
     // Cached register indices (resolving by name every vertex would be slow).
     private let idx: Indices
+    private let qIdx: [Int] // q1...q32
 
     private struct Motion {
         var zoom = 1.0, rot = 0.0, cx = 0.5, cy = 0.5
@@ -50,6 +55,8 @@ final class MilkdropPreset {
         warpScale = preset.param("fwarpscale", default: 1.0)
         warpAnimSpeed = preset.param("fwarpanimspeed", default: 1.0)
         gamma = preset.param("fgammaadj", default: 1.0)
+        warpShaderSource = preset.warpShader
+        compShaderSource = preset.compShader
 
         base = Motion(
             zoom: preset.param("zoom", default: 1.0),
@@ -75,6 +82,8 @@ final class MilkdropPreset {
             time: context.index(of: "time"), frame: context.index(of: "frame"),
             fps: context.index(of: "fps"), bass: context.index(of: "bass"),
             mid: context.index(of: "mid"), treb: context.index(of: "treb"))
+        let ctx = context // avoid capturing self in the map closure below
+        qIdx = (1...32).map { ctx.index(of: "q\($0)") }
 
         perFrameInit = try? ExpressionProgram.compile(preset.perFrameInit, into: context)
         perFrame = try? ExpressionProgram.compile(preset.perFrame, into: context)
@@ -142,6 +151,9 @@ final class MilkdropPreset {
         v -= dy
         return (u, v)
     }
+
+    /// The q1...q32 values after the latest per_frame run (for comp shaders).
+    func qValues() -> [Float] { qIdx.map { Float(context[$0]) } }
 
     // MARK: - Motion helpers
 

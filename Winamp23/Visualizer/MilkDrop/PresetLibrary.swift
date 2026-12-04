@@ -80,5 +80,19 @@ final class PresetLibrary {
         per_frame_4=warp = 1.0 + 2.5*treb;
         per_pixel_1=zoom = zoom + 0.05*sin(x*10 + time)*0.1;
         """),
+        // A v2-style preset exercising the HLSL comp-shader path.
+        ("Neon Comp", """
+        fDecay=0.98
+        warp=1.0
+        per_frame_1=zoom = 1.0 + 0.03*bass;
+        per_frame_2=rot = 0.02 + 0.03*treb;
+        per_frame_3=q1 = 0.5 + 0.5*sin(time*0.6);
+        per_pixel_1=rot = rot + 0.02*rad;
+        comp_1=shader_body {
+        comp_2=   float3 c = GetMain(uv).xyz;
+        comp_3=   float glow = 0.4 + 0.6*bass;
+        comp_4=   ret = c * float3(1.0, 0.5 + 0.5*q1, glow) + 0.04*treb;
+        comp_5= }
+        """),
     ]
 }

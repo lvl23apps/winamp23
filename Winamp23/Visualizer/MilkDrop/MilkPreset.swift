@@ -16,8 +16,11 @@ struct MilkPreset {
     var perFrameInit = ""
     var perFrame = ""
     var perPixel = ""
+    /// Raw HLSL for the warp / composite shaders (MilkDrop 2 "v2" presets).
+    var warpShader = ""
+    var compShader = ""
     /// True if the preset declared warp_/comp_ shader code (MilkDrop 2).
-    var usesShaders = false
+    var usesShaders: Bool { !warpShader.isEmpty || !compShader.isEmpty }
 
     func param(_ name: String, default fallback: Double) -> Double {
         params[name.lowercased()] ?? fallback
@@ -28,6 +31,8 @@ struct MilkPreset {
         var initBlocks: [(Int, String)] = []
         var frameBlocks: [(Int, String)] = []
         var pixelBlocks: [(Int, String)] = []
+        var warpBlocks: [(Int, String)] = []
+        var compBlocks: [(Int, String)] = []
 
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -42,8 +47,10 @@ struct MilkPreset {
                 frameBlocks.append((n, value))
             } else if let n = trailingIndex(of: key, prefix: "per_pixel_") {
                 pixelBlocks.append((n, value))
-            } else if key.hasPrefix("warp_") || key.hasPrefix("comp_") {
-                preset.usesShaders = true
+            } else if let n = trailingIndex(of: key, prefix: "warp_") {
+                warpBlocks.append((n, value))
+            } else if let n = trailingIndex(of: key, prefix: "comp_") {
+                compBlocks.append((n, value))
             } else {
                 preset.params[key] = Double(value.trimmingCharacters(in: .whitespaces))
             }
@@ -52,6 +59,8 @@ struct MilkPreset {
         preset.perFrameInit = join(initBlocks)
         preset.perFrame = join(frameBlocks)
         preset.perPixel = join(pixelBlocks)
+        preset.warpShader = join(warpBlocks)
+        preset.compShader = join(compBlocks)
         return preset
     }
 
