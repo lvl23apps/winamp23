@@ -216,6 +216,12 @@ struct MainWindow: View {
             }
             Divider()
             Button((windows.milkdropOpen ? "✓ " : "") + "MilkDrop…") { windows.toggleMilkdrop() }
+            if windows.milkdropOpen {
+                Button("Next Preset") { windows.milkdropNext() }
+                Button("Previous Preset") { windows.milkdropPrevious() }
+                Button("Random Preset") { windows.milkdropRandom() }
+                Button("Load Presets…") { windows.milkdropLoadPresets() }
+            }
         }
         Divider()
         Button("Quit Winamp23") { NSApp.terminate(nil) }

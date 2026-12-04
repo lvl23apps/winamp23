@@ -28,6 +28,7 @@ final class WindowManager {
     private var equalizerWindow: NSWindow?
     private var playlistWindow: NSWindow?
     private var milkdropWindow: NSWindow?
+    @ObservationIgnored private var milkdropController: MilkdropController?
     @ObservationIgnored private var milkdropCloseObserver: (any NSObjectProtocol)?
 
     /// Registers the main window for docking/magnetism.
@@ -56,6 +57,8 @@ final class WindowManager {
 
     private func openMilkdrop() {
         guard let player else { return }
+        let controller = MilkdropController()
+        milkdropController = controller
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 640, height: 480),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -63,7 +66,7 @@ final class WindowManager {
             defer: false
         )
         window.title = "Winamp23 — MilkDrop"
-        window.contentView = NSHostingView(rootView: MilkdropView(player: player))
+        window.contentView = NSHostingView(rootView: MilkdropView(player: player, controller: controller))
         window.isReleasedWhenClosed = false
         window.center()
         milkdropWindow = window
@@ -88,8 +91,15 @@ final class WindowManager {
         milkdropCloseObserver = nil
         milkdropWindow?.orderOut(nil)
         milkdropWindow = nil
+        milkdropController = nil
         milkdropOpen = false
     }
+
+    // Preset navigation forwarded from the main window's Visualization menu.
+    func milkdropNext() { milkdropController?.next() }
+    func milkdropPrevious() { milkdropController?.previous() }
+    func milkdropRandom() { milkdropController?.random() }
+    func milkdropLoadPresets() { milkdropController?.loadFromDisk() }
 
     private func openEqualizer() {
         guard let skin, let player else { return }

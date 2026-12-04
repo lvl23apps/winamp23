@@ -2,50 +2,56 @@
 //  MilkdropRenderer.swift
 //  Winamp23
 //
-//  Milestone 1 of the native MilkDrop engine: a Metal feedback visualizer.
-//  Each frame resamples the previous frame through a zoom/rotate warp with
-//  decay (the classic feedback "tunnel"), draws the audio waveform on top, and
-//  presents the accumulation texture. Audio reactivity comes from bass/mid/treb.
-//  The preset engine (NS-EEL, warp mesh, shaders) arrives in later milestones.
+//  Milestone 3 of the native MilkDrop engine: a per-frame/per-pixel warp mesh.
+//  Each frame the preset's per_frame code runs once, then per_pixel runs for
+//  every vertex of a grid to compute where it samples the previous frame. That
+//  warped feedback (with decay) plus the audio waveform is the classic look.
+//  NS-EEL drives it all; HLSL warp/comp shaders arrive in a later milestone.
 //
 
 import MetalKit
+import QuartzCore
 import simd
 
 final class MilkdropRenderer: NSObject, MTKViewDelegate {
-    private struct WarpUniforms {
-        var center = SIMD2<Float>(0.5, 0.5)
-        var translate = SIMD2<Float>(0, 0)
-        var zoom: Float = 1
-        var rot: Float = 0
-        var decay: Float = 0.97
-        var aspect: Float = 1
-    }
-
     private let player: AudioPlayer
+    private let controller: MilkdropController
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
 
-    private var warpPipeline: MTLRenderPipelineState!
+    private var meshPipeline: MTLRenderPipelineState!
     private var wavePipeline: MTLRenderPipelineState!
     private var presentPipeline: MTLRenderPipelineState!
 
     // Ping-pong accumulation textures (rgba16Float).
     private var feedback: [MTLTexture] = []
     private var currentIndex = 0
+
     private var waveBuffer: MTLBuffer?
+    private var meshVertexBuffer: MTLBuffer?
+    private var meshIndexBuffer: MTLBuffer?
+    private var meshIndexCount = 0
 
-    private var rotation: Float = 0
+    // Warp grid resolution (vertices = (meshX+1) * (meshY+1)).
+    private let meshX = 32
+    private let meshY = 24
+    private var meshVertices: [SIMD4<Float>] = []
 
-    init?(player: AudioPlayer, pixelFormat: MTLPixelFormat) {
+    private let startTime = CACurrentMediaTime()
+    private var lastTime = CACurrentMediaTime()
+    private var frameCount = 0
+
+    init?(player: AudioPlayer, controller: MilkdropController, pixelFormat: MTLPixelFormat) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary() else { return nil }
         self.player = player
+        self.controller = controller
         self.device = device
         self.commandQueue = queue
         super.init()
         buildPipelines(library: library, drawableFormat: pixelFormat)
+        buildMeshIndices()
     }
 
     var metalDevice: MTLDevice { device }
@@ -59,8 +65,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
             desc.vertexFunction = library.makeFunction(name: vertex)
             desc.fragmentFunction = library.makeFunction(name: fragment)
             desc.colorAttachments[0].pixelFormat = format
-            if blend {
-                let a = desc.colorAttachments[0]!
+            if blend, let a = desc.colorAttachments[0] {
                 a.isBlendingEnabled = true
                 a.rgbBlendOperation = .add
                 a.sourceRGBBlendFactor = .sourceAlpha
@@ -69,9 +74,31 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
             return try? device.makeRenderPipelineState(descriptor: desc)
         }
 
-        warpPipeline = pipeline("fullscreen_vertex", "warp_fragment", accum)
+        meshPipeline = pipeline("mesh_warp_vertex", "mesh_warp_fragment", accum)
         wavePipeline = pipeline("wave_vertex", "wave_fragment", accum, blend: true)
         presentPipeline = pipeline("fullscreen_vertex", "present_fragment", drawableFormat)
+    }
+
+    /// Static triangle indices for the warp grid.
+    private func buildMeshIndices() {
+        var indices: [UInt16] = []
+        let stride = meshX + 1
+        for gy in 0..<meshY {
+            for gx in 0..<meshX {
+                let v00 = UInt16(gy * stride + gx)
+                let v10 = UInt16(gy * stride + gx + 1)
+                let v01 = UInt16((gy + 1) * stride + gx)
+                let v11 = UInt16((gy + 1) * stride + gx + 1)
+                indices += [v00, v10, v01, v10, v11, v01]
+            }
+        }
+        meshIndexCount = indices.count
+        meshIndexBuffer = device.makeBuffer(bytes: indices,
+                                            length: indices.count * MemoryLayout<UInt16>.stride,
+                                            options: .storageModeShared)
+        meshVertices = Array(repeating: .zero, count: stride * (meshY + 1))
+        meshVertexBuffer = device.makeBuffer(length: meshVertices.count * MemoryLayout<SIMD4<Float>>.stride,
+                                             options: .storageModeShared)
     }
 
     // MARK: - MTKViewDelegate
@@ -81,10 +108,11 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        // MTKView draws on the main thread, so reading the @MainActor player is safe.
-        let snapshot: (bass: Float, mid: Float, treb: Float, wave: [Float]) =
+        // MTKView draws on the main thread, so reading the @MainActor player /
+        // controller is safe.
+        let snapshot: (bass: Float, mid: Float, treb: Float, wave: [Float], preset: MilkdropPreset) =
             MainActor.assumeIsolated {
-                (player.bass, player.mid, player.treb, player.visualizerWaveform)
+                (player.bass, player.mid, player.treb, player.visualizerWaveform, controller.current)
             }
         renderFrame(in: view, audio: snapshot)
     }
@@ -103,34 +131,41 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
     }
 
     private func renderFrame(in view: MTKView,
-                             audio: (bass: Float, mid: Float, treb: Float, wave: [Float])) {
-        guard let warpPipeline, let wavePipeline, let presentPipeline,
+                             audio: (bass: Float, mid: Float, treb: Float, wave: [Float], preset: MilkdropPreset)) {
+        guard let meshPipeline, let wavePipeline, let presentPipeline,
               feedback.count == 2,
+              let vertexBuffer = meshVertexBuffer, let indexBuffer = meshIndexBuffer,
               let drawable = view.currentDrawable,
               let commandBuffer = commandQueue.makeCommandBuffer() else { return }
 
+        let now = CACurrentMediaTime()
+        let dt = max(1.0 / 240.0, now - lastTime)
+        lastTime = now
+        let time = now - startTime
+        frameCount += 1
+
+        let preset = audio.preset
+        preset.updateFrame(time: time, frame: frameCount, fps: 1.0 / dt,
+                           bass: Double(audio.bass), mid: Double(audio.mid), treb: Double(audio.treb))
+        updateMesh(time: time, preset: preset, into: vertexBuffer)
+
         let previous = feedback[currentIndex]
         let target = feedback[1 - currentIndex]
-        let size = view.drawableSize
+        var decay = Float(preset.decay)
 
-        rotation += 0.002 + audio.mid * 0.01
-        var uniforms = WarpUniforms()
-        uniforms.zoom = 1.008 + audio.bass * 0.06
-        uniforms.rot = 0.002 + audio.treb * 0.008
-        uniforms.decay = 0.965
-        uniforms.aspect = size.height > 0 ? Float(size.width / size.height) : 1
-
-        // Pass 1: warp the previous frame into the target.
+        // Pass 1: warp the previous frame through the mesh into the target.
         let warpPass = MTLRenderPassDescriptor()
         warpPass.colorAttachments[0].texture = target
         warpPass.colorAttachments[0].loadAction = .clear
         warpPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
         warpPass.colorAttachments[0].storeAction = .store
         if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: warpPass) {
-            enc.setRenderPipelineState(warpPipeline)
+            enc.setRenderPipelineState(meshPipeline)
+            enc.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
             enc.setFragmentTexture(previous, index: 0)
-            enc.setFragmentBytes(&uniforms, length: MemoryLayout<WarpUniforms>.stride, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            enc.setFragmentBytes(&decay, length: MemoryLayout<Float>.stride, index: 0)
+            enc.drawIndexedPrimitives(type: .triangle, indexCount: meshIndexCount,
+                                      indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)
             enc.endEncoding()
         }
 
@@ -154,6 +189,8 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
            let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
             enc.setRenderPipelineState(presentPipeline)
             enc.setFragmentTexture(target, index: 0)
+            var gamma = Float(preset.gamma)
+            enc.setFragmentBytes(&gamma, length: MemoryLayout<Float>.stride, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             enc.endEncoding()
         }
@@ -161,6 +198,24 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         commandBuffer.present(drawable)
         commandBuffer.commit()
         currentIndex = 1 - currentIndex
+    }
+
+    /// Computes each grid vertex's clip-space position (.xy) and warped source
+    /// UV (.zw) from the preset, then uploads them.
+    private func updateMesh(time: Double, preset: MilkdropPreset, into buffer: MTLBuffer) {
+        let stride = meshX + 1
+        for gy in 0...meshY {
+            let y = Double(gy) / Double(meshY)
+            for gx in 0...meshX {
+                let x = Double(gx) / Double(meshX)
+                let (u, v) = preset.sourceUV(x: x, y: y, time: time)
+                let clipX = Float(x * 2 - 1)
+                let clipY = Float(1 - y * 2) // y = 0 is the top row
+                meshVertices[gy * stride + gx] = SIMD4<Float>(clipX, clipY, Float(u), Float(v))
+            }
+        }
+        buffer.contents().copyMemory(from: meshVertices,
+                                     byteCount: meshVertices.count * MemoryLayout<SIMD4<Float>>.stride)
     }
 
     /// Builds the waveform line vertices (clip space) into a reused buffer.

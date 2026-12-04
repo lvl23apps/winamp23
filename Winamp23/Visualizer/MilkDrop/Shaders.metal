@@ -52,6 +52,25 @@ fragment float4 warp_fragment(VSOut in [[stage_in]],
     return previous.sample(smp, uv) * u.decay;
 }
 
+// Warp mesh: each vertex carries its clip-space position in .xy and the source
+// UV (where to sample the previous frame) in .zw. The warp grid is computed on
+// the CPU from the preset's per_pixel equations.
+vertex VSOut mesh_warp_vertex(const device float4 *verts [[buffer(0)]],
+                              uint vid [[vertex_id]]) {
+    float4 v = verts[vid];
+    VSOut out;
+    out.position = float4(v.xy, 0, 1);
+    out.uv = v.zw;
+    return out;
+}
+
+fragment float4 mesh_warp_fragment(VSOut in [[stage_in]],
+                                   texture2d<float> previous [[texture(0)]],
+                                   constant float &decay [[buffer(0)]]) {
+    constexpr sampler smp(address::clamp_to_edge, filter::linear);
+    return previous.sample(smp, in.uv) * decay;
+}
+
 // Waveform: positions are supplied in clip space (-1...1).
 vertex float4 wave_vertex(const device float2 *verts [[buffer(0)]],
                           uint vid [[vertex_id]]) {
@@ -62,9 +81,13 @@ fragment float4 wave_fragment(constant float4 &color [[buffer(0)]]) {
     return color;
 }
 
-// Present: copy the accumulation texture to the drawable.
+// Present (composite): copy the accumulation texture to the drawable, applying
+// the preset's gamma as a brightness multiply.
 fragment float4 present_fragment(VSOut in [[stage_in]],
-                                 texture2d<float> source [[texture(0)]]) {
+                                 texture2d<float> source [[texture(0)]],
+                                 constant float &gamma [[buffer(0)]]) {
     constexpr sampler smp(address::clamp_to_edge, filter::linear);
-    return source.sample(smp, in.uv);
+    float4 c = source.sample(smp, in.uv);
+    c.rgb = min(c.rgb * gamma, 1.0);
+    return c;
 }
