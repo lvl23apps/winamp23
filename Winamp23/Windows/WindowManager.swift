@@ -16,6 +16,7 @@ import Observation
 final class WindowManager {
     private(set) var equalizerOpen = false
     private(set) var playlistOpen = false
+    private(set) var milkdropOpen = false
 
     /// Set by the AppDelegate once the shared state and main window exist.
     @ObservationIgnored weak var mainWindow: NSWindow?
@@ -26,6 +27,8 @@ final class WindowManager {
     @ObservationIgnored private let dock = WindowDock()
     private var equalizerWindow: NSWindow?
     private var playlistWindow: NSWindow?
+    private var milkdropWindow: NSWindow?
+    @ObservationIgnored private var milkdropCloseObserver: (any NSObjectProtocol)?
 
     /// Registers the main window for docking/magnetism.
     func attachMainWindow(_ window: NSWindow) {
@@ -45,6 +48,47 @@ final class WindowManager {
 
     func togglePlaylist() {
         playlistOpen ? closePlaylist() : openPlaylist()
+    }
+
+    func toggleMilkdrop() {
+        milkdropOpen ? closeMilkdrop() : openMilkdrop()
+    }
+
+    private func openMilkdrop() {
+        guard let player else { return }
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Winamp23 — MilkDrop"
+        window.contentView = NSHostingView(rootView: MilkdropView(player: player))
+        window.isReleasedWhenClosed = false
+        window.center()
+        milkdropWindow = window
+
+        // A titlebar close should reset our open state.
+        milkdropCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.milkdropOpen = false
+                    self?.milkdropWindow = nil
+                }
+            }
+
+        window.makeKeyAndOrderFront(nil)
+        milkdropOpen = true
+    }
+
+    private func closeMilkdrop() {
+        if let milkdropCloseObserver {
+            NotificationCenter.default.removeObserver(milkdropCloseObserver)
+        }
+        milkdropCloseObserver = nil
+        milkdropWindow?.orderOut(nil)
+        milkdropWindow = nil
+        milkdropOpen = false
     }
 
     private func openEqualizer() {

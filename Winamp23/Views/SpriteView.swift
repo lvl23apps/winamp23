@@ -116,44 +116,6 @@ struct BitmapText: View {
     }
 }
 
-/// The classic spectrum-analyzer visualizer. Draws the audio player's live
-/// band magnitudes as skin-colored bars, pixel-blocky at any scale. Bars are
-/// 3px wide with a 1px gap, matching Winamp's 76px analyzer area.
-struct Visualizer: View {
-    @Environment(SkinManager.self) private var skin
-    @Environment(AudioPlayer.self) private var player
-
-    private let barWidth: CGFloat = 3
-    private let gap: CGFloat = 1
-    private let height: CGFloat = 16 // skin px; bar colors span these rows
-
-    var body: some View {
-        let scale = skin.scale
-        let bars = player.spectrum
-        let colors = skin.visColors
-        Canvas { ctx, _ in
-            guard colors.count >= 18 else { return } // 0..1 bg/grid, 2..17 bars
-            for (i, level) in bars.enumerated() {
-                let x = CGFloat(i) * (barWidth + gap) * scale
-                let rows = Int((CGFloat(level) * height).rounded())
-                guard rows > 0 else { continue }
-                for r in 0..<rows {
-                    // r = 0 is the bottom row; color ramps bottom→top (2→17).
-                    let color = colors[min(17, 2 + r)]
-                    let rect = CGRect(x: x,
-                                      y: (height - 1 - CGFloat(r)) * scale,
-                                      width: barWidth * scale,
-                                      height: scale)
-                    ctx.fill(Path(rect), with: .color(color))
-                }
-            }
-        }
-        .frame(width: CGFloat(AudioPlayer.visualizerBarCount) * (barWidth + gap) * scale,
-               height: height * scale,
-               alignment: .topLeading)
-    }
-}
-
 /// The MM:SS playback time, drawn from NUMBERS digit sprites at the exact
 /// offsets webamp uses (colon gap is baked into MAIN.BMP).
 struct TimeDisplay: View {

@@ -26,6 +26,7 @@ struct MainWindow: View {
     /// Window collapsed to its titlebar strip.
     @State private var shaded = false
     @State private var alwaysOnTop = false
+    @State private var visualizerMode: VisualizerMode = .spectrum
 
     private var currentSize: CGSize { shaded ? MainWindowLayout.shadeSize : MainWindowLayout.size }
 
@@ -104,7 +105,7 @@ struct MainWindow: View {
                 .contentShape(Rectangle())
                 .onTapGesture { showRemaining.toggle() }
                 .placed(MainWindowLayout.timeDisplay, scale: scale)
-            Visualizer()
+            Visualizer(mode: $visualizerMode)
                 .placed(MainWindowLayout.visualizer, scale: scale)
             BitmapText(text: titleText, width: MainWindowLayout.marquee.w)
                 .placed(MainWindowLayout.marquee, scale: scale)
@@ -207,6 +208,15 @@ struct MainWindow: View {
         Button(shaded ? "Unshade" : "Windowshade Mode") { shaded.toggle() }
         Button(showRemaining ? "Time Elapsed" : "Time Remaining") { showRemaining.toggle() }
         Button(alwaysOnTop ? "✓ Always On Top" : "Always On Top") { toggleAlwaysOnTop() }
+        Menu("Visualization") {
+            ForEach(VisualizerMode.allCases) { mode in
+                Button((visualizerMode == mode ? "✓ " : "") + mode.rawValue) {
+                    visualizerMode = mode
+                }
+            }
+            Divider()
+            Button((windows.milkdropOpen ? "✓ " : "") + "MilkDrop…") { windows.toggleMilkdrop() }
+        }
         Divider()
         Button("Quit Winamp23") { NSApp.terminate(nil) }
     }

@@ -1,0 +1,70 @@
+//
+//  Shaders.metal
+//  Winamp23
+//
+//  Metal shaders for the MilkDrop visualizer foundation: a feedback "warp" pass
+//  that resamples the previous frame through a zoom/rotate transform with decay,
+//  a line pass for the audio waveform, and a present pass that blits the
+//  accumulation texture to the drawable.
+//
+
+#include <metal_stdlib>
+using namespace metal;
+
+struct WarpUniforms {
+    float2 center;     // usually 0.5, 0.5
+    float2 translate;  // feedback drift
+    float  zoom;       // > 1 pulls the image inward (classic tunnel)
+    float  rot;        // radians per frame
+    float  decay;      // 0...1 trail persistence
+    float  aspect;     // width / height
+};
+
+struct VSOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+// Full-screen triangle-strip quad. UV has origin at top-left.
+vertex VSOut fullscreen_vertex(uint vid [[vertex_id]]) {
+    float2 corners[4] = { float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };
+    float2 p = corners[vid];
+    VSOut out;
+    out.position = float4(p, 0, 1);
+    out.uv = float2((p.x + 1) * 0.5, 1.0 - (p.y + 1) * 0.5);
+    return out;
+}
+
+fragment float4 warp_fragment(VSOut in [[stage_in]],
+                              texture2d<float> previous [[texture(0)]],
+                              constant WarpUniforms &u [[buffer(0)]]) {
+    constexpr sampler smp(address::clamp_to_edge, filter::linear);
+
+    float2 uv = in.uv - u.center;
+    uv.x *= u.aspect;                 // work in square space
+    float c = cos(u.rot);
+    float s = sin(u.rot);
+    uv = float2(uv.x * c - uv.y * s, uv.x * s + uv.y * c);
+    uv /= u.zoom;
+    uv.x /= u.aspect;
+    uv += u.center + u.translate;
+
+    return previous.sample(smp, uv) * u.decay;
+}
+
+// Waveform: positions are supplied in clip space (-1...1).
+vertex float4 wave_vertex(const device float2 *verts [[buffer(0)]],
+                          uint vid [[vertex_id]]) {
+    return float4(verts[vid], 0, 1);
+}
+
+fragment float4 wave_fragment(constant float4 &color [[buffer(0)]]) {
+    return color;
+}
+
+// Present: copy the accumulation texture to the drawable.
+fragment float4 present_fragment(VSOut in [[stage_in]],
+                                 texture2d<float> source [[texture(0)]]) {
+    constexpr sampler smp(address::clamp_to_edge, filter::linear);
+    return source.sample(smp, in.uv);
+}

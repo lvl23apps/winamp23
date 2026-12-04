@@ -49,8 +49,22 @@ final class AudioPlayer {
 
     /// Number of bars in the spectrum visualizer.
     nonisolated static let visualizerBarCount = 19
+    /// Number of samples in the oscilloscope waveform (one per vis pixel column).
+    nonisolated static let waveformPointCount = 76
     /// Smoothed spectrum magnitudes (0...1 per bar) driven by the output tap.
     private(set) var spectrum = [Float](repeating: 0, count: AudioPlayer.visualizerBarCount)
+    /// Slowly-falling peak caps for the spectrum bars (0...1).
+    private(set) var spectrumPeaks = [Float](repeating: 0, count: AudioPlayer.visualizerBarCount)
+    /// Latest oscilloscope waveform, each sample -1...1.
+    private(set) var waveform = [Float](repeating: 0, count: AudioPlayer.waveformPointCount)
+
+    /// Higher-resolution waveform for the MilkDrop visualizer (-1...1).
+    nonisolated static let visualizerWaveformCount = 512
+    private(set) var visualizerWaveform = [Float](repeating: 0, count: AudioPlayer.visualizerWaveformCount)
+    /// Smoothed low / mid / high energy (0...1-ish) for driving the visualizer.
+    private(set) var bass: Float = 0
+    private(set) var mid: Float = 0
+    private(set) var treb: Float = 0
 
     /// 10-band EQ inserted between the player node and the mixer.
     let equalizer = Equalizer()
@@ -144,6 +158,8 @@ final class AudioPlayer {
         seekFrame = 0
         currentTime = 0
         spectrum = [Float](repeating: 0, count: spectrum.count)
+        spectrumPeaks = [Float](repeating: 0, count: spectrumPeaks.count)
+        waveform = [Float](repeating: 0, count: waveform.count)
         stopTimer()
     }
 
@@ -222,17 +238,50 @@ final class AudioPlayer {
         let frames = Int(buffer.frameLength)
         let samples = Array(UnsafeBufferPointer(start: channels[0], count: frames))
         let bars = analyzer.process(samples: samples)
-        Task { @MainActor [weak self] in self?.updateSpectrum(bars) }
+        let wave = Self.downsample(samples, to: Self.waveformPointCount)
+        let visWave = Self.downsample(samples, to: Self.visualizerWaveformCount)
+        let (bass, mid, treb) = Self.bands(from: bars)
+        Task { @MainActor [weak self] in
+            self?.updateVisualization(bars: bars, waveform: wave,
+                                      visWave: visWave, bass: bass, mid: mid, treb: treb)
+        }
     }
 
-    private func updateSpectrum(_ bars: [Float]) {
+    /// Collapses the log-spaced bars into low / mid / high energy averages.
+    nonisolated private static func bands(from bars: [Float]) -> (Float, Float, Float) {
+        func avg(_ range: Range<Int>) -> Float {
+            let clamped = range.clamped(to: bars.indices)
+            guard !clamped.isEmpty else { return 0 }
+            return bars[clamped].reduce(0, +) / Float(clamped.count)
+        }
+        return (avg(0..<5), avg(6..<13), avg(13..<19))
+    }
+
+    /// Picks `count` evenly-spaced samples to feed the oscilloscope.
+    nonisolated private static func downsample(_ samples: [Float], to count: Int) -> [Float] {
+        guard samples.count >= count, count > 0 else { return samples }
+        let step = samples.count / count
+        return (0..<count).map { max(-1, min(1, samples[$0 * step])) }
+    }
+
+    private func updateVisualization(bars: [Float], waveform: [Float],
+                                     visWave: [Float], bass: Float, mid: Float, treb: Float) {
+        self.waveform = waveform
+        self.visualizerWaveform = visWave
+        // Light smoothing so the MilkDrop warp doesn't jitter.
+        self.bass = bass > self.bass ? bass : self.bass * 0.85 + bass * 0.15
+        self.mid = mid > self.mid ? mid : self.mid * 0.85 + mid * 0.15
+        self.treb = treb > self.treb ? treb : self.treb * 0.85 + treb * 0.15
         guard bars.count == spectrum.count else { spectrum = bars; return }
-        // Fast attack, slow decay for a lively but readable display.
+        // Fast attack, slow decay for the bars; even slower fall for the peaks.
         var updated = spectrum
+        var peaks = spectrumPeaks
         for i in bars.indices {
             updated[i] = bars[i] > updated[i] ? bars[i] : updated[i] * 0.80
+            peaks[i] = max(updated[i], peaks[i] - 0.025)
         }
         spectrum = updated
+        spectrumPeaks = peaks
     }
 
     // MARK: - Metadata
