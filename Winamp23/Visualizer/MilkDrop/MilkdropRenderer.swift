@@ -22,6 +22,12 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
     private var meshPipeline: MTLRenderPipelineState!
     private var wavePipeline: MTLRenderPipelineState!
     private var presentPipeline: MTLRenderPipelineState!
+    private var blurPipeline: MTLRenderPipelineState!
+
+    // Down-sampled Gaussian blur levels of the frame (GetBlur1/2/3) + scratch
+    // textures for the horizontal pass at each level.
+    private var blur: [MTLTexture] = []
+    private var blurScratch: [MTLTexture] = []
 
     private let drawableFormat: MTLPixelFormat
     private var compSampler: MTLSamplerState?
@@ -144,6 +150,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         meshPipeline = pipeline("mesh_warp_vertex", "mesh_warp_fragment", accum)
         wavePipeline = pipeline("wave_vertex", "wave_fragment", accum, blend: true)
         presentPipeline = pipeline("fullscreen_vertex", "present_fragment", drawableFormat)
+        blurPipeline = pipeline("fullscreen_vertex", "blur_fragment", accum)
     }
 
     /// Static triangle indices for the warp grid.
@@ -195,6 +202,57 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         feedback = [device.makeTexture(descriptor: desc), device.makeTexture(descriptor: desc)]
             .compactMap { $0 }
         currentIndex = 0
+
+        // Blur levels at 1/2, 1/4, 1/8 resolution (+ scratch for the H pass).
+        blur = []
+        blurScratch = []
+        for level in 1...3 {
+            let bw = max(1, width >> level)
+            let bh = max(1, height >> level)
+            let bdesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float, width: bw, height: bh, mipmapped: false)
+            bdesc.usage = [.renderTarget, .shaderRead]
+            bdesc.storageMode = .private
+            guard let b = device.makeTexture(descriptor: bdesc),
+                  let s = device.makeTexture(descriptor: bdesc) else { continue }
+            blur.append(b)
+            blurScratch.append(s)
+        }
+    }
+
+    /// Computes the three blur levels from `source` into `blur[0...2]`.
+    private func computeBlurs(from source: MTLTexture, commandBuffer: MTLCommandBuffer) {
+        guard blurPipeline != nil, blur.count == 3, blurScratch.count == 3 else { return }
+        var src = source
+        for level in 0..<3 {
+            let dst = blur[level], scratch = blurScratch[level]
+            let w = Float(dst.width), h = Float(dst.height)
+            blurPass(commandBuffer, src: src, dst: scratch, step: SIMD2<Float>(1 / w, 0))
+            blurPass(commandBuffer, src: scratch, dst: dst, step: SIMD2<Float>(0, 1 / h))
+            src = dst
+        }
+    }
+
+    private func blurPass(_ commandBuffer: MTLCommandBuffer, src: MTLTexture,
+                          dst: MTLTexture, step: SIMD2<Float>) {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = dst
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        enc.setRenderPipelineState(blurPipeline)
+        enc.setFragmentTexture(src, index: 0)
+        var s = step
+        enc.setFragmentBytes(&s, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        enc.endEncoding()
+    }
+
+    /// Binds the blur levels at texture indices 1/2/3, falling back to `main`.
+    private func bindBlurTextures(_ enc: MTLRenderCommandEncoder, fallback main: MTLTexture) {
+        enc.setFragmentTexture(blur.count == 3 ? blur[0] : main, index: 1)
+        enc.setFragmentTexture(blur.count == 3 ? blur[1] : main, index: 2)
+        enc.setFragmentTexture(blur.count == 3 ? blur[2] : main, index: 3)
     }
 
     private func renderFrame(in view: MTKView,
@@ -232,6 +290,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentTexture(previous, index: 0)
             if let warpShaderPipeline = warpPipeline(for: preset), let compSampler {
                 enc.setRenderPipelineState(warpShaderPipeline)
+                bindBlurTextures(enc, fallback: previous) // last frame's blur
                 enc.setFragmentSamplerState(compSampler, index: 0)
                 var uniforms = compUniforms(view: view, preset: preset, audio: audio,
                                             time: time, fps: 1.0 / dt)
@@ -262,6 +321,9 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
             enc.endEncoding()
         }
 
+        // Pass 2b: compute blur levels of the warped frame for GetBlur1/2/3.
+        computeBlurs(from: target, commandBuffer: commandBuffer)
+
         // Pass 3: composite to the drawable — the preset's comp shader if it
         // translated/compiled, otherwise the built-in gamma present.
         if let pass = view.currentRenderPassDescriptor,
@@ -269,6 +331,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
             if let compPipeline = compPipeline(for: preset), let compSampler {
                 enc.setRenderPipelineState(compPipeline)
                 enc.setFragmentTexture(target, index: 0)
+                bindBlurTextures(enc, fallback: target)
                 enc.setFragmentSamplerState(compSampler, index: 0)
                 var uniforms = compUniforms(view: view, preset: preset, audio: audio,
                                             time: time, fps: 1.0 / dt)

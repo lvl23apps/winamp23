@@ -54,6 +54,7 @@ struct ShaderTranslatorTests {
         "shader_body { float3 c = GetMain(uv).xyz; ret = lerp(c, float3(1.0) - c, bass); }",
         "shader_body { float2 p = uv; p.x += 0.01 * sin(time + q1); ret = GetMain(p).xyz * (1.0 + treb); }",
         "shader_body { float3x3 m = float3x3(1,0,0, 0,1,0, 0,0,1); ret = mul(m, GetMain(uv).xyz); }",
+        "shader_body { ret = GetMain(uv).xyz + GetBlur1(uv).xyz*0.4 + GetBlur2(uv).xyz*0.2; }",
     ]
 
     @Test func generatedMSLCompiles() throws {

@@ -83,6 +83,20 @@ fragment float4 wave_fragment(constant float4 &color [[buffer(0)]]) {
     return color;
 }
 
+// Separable Gaussian blur (one axis per pass); `step` is the per-tap UV offset.
+fragment float4 blur_fragment(VSOut in [[stage_in]],
+                              texture2d<float> src [[texture(0)]],
+                              constant float2 &step [[buffer(0)]]) {
+    constexpr sampler smp(address::clamp_to_edge, filter::linear);
+    const float w[5] = { 0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216 };
+    float3 c = src.sample(smp, in.uv).rgb * w[0];
+    for (int i = 1; i < 5; i++) {
+        c += src.sample(smp, in.uv + step * float(i)).rgb * w[i];
+        c += src.sample(smp, in.uv - step * float(i)).rgb * w[i];
+    }
+    return float4(c, 1.0);
+}
+
 // Present (composite): copy the accumulation texture to the drawable, applying
 // the preset's gamma as a brightness multiply.
 fragment float4 present_fragment(VSOut in [[stage_in]],

@@ -61,7 +61,7 @@ enum ShaderTranslator {
 
     private static let identifierMap: [String: String] = [
         "GetMain": "__getMain", "GetPixel": "__getMain",
-        "GetBlur1": "__getMain", "GetBlur2": "__getMain", "GetBlur3": "__getMain",
+        "GetBlur1": "__getBlur1", "GetBlur2": "__getBlur2", "GetBlur3": "__getBlur3",
         "lerp": "mix",
         "frac": "fract",
         "ddx": "dfdx", "ddy": "dfdy",
@@ -152,6 +152,22 @@ enum ShaderTranslator {
 
     """
 
+    /// The fragment's texture/sampler/uniform argument list plus the sampling
+    /// macros, shared by the comp and warp fragments.
+    private static let fragmentArgs = """
+                                              texture2d<float> mainTex [[texture(0)]],
+                                              texture2d<float> blur1Tex [[texture(1)]],
+                                              texture2d<float> blur2Tex [[texture(2)]],
+                                              texture2d<float> blur3Tex [[texture(3)]],
+                                              sampler mainSamp [[sampler(0)]],
+                                              constant ShaderUniforms &U [[buffer(0)]]) {
+            #define __getMain(uvArg) mainTex.sample(mainSamp, (uvArg))
+            #define __getBlur1(uvArg) blur1Tex.sample(mainSamp, (uvArg))
+            #define __getBlur2(uvArg) blur2Tex.sample(mainSamp, (uvArg))
+            #define __getBlur3(uvArg) blur3Tex.sample(mainSamp, (uvArg))
+
+    """
+
     /// Declares the MilkDrop built-in locals. `uv` / `uvOrig` are the in-struct
     /// member expressions for this stage.
     private static func locals(uv: String, uvOrig: String) -> String {
@@ -199,12 +215,7 @@ enum ShaderTranslator {
         }
 
         fragment float4 comp_fragment_dynamic(CompVSOut in [[stage_in]],
-                                              texture2d<float> mainTex [[texture(0)]],
-                                              sampler mainSamp [[sampler(0)]],
-                                              constant ShaderUniforms &U [[buffer(0)]]) {
-            #define __getMain(uvArg) mainTex.sample(mainSamp, (uvArg))
-
-        """ + locals(uv: "in.uv", uvOrig: "in.uv")
+        """ + fragmentArgs + locals(uv: "in.uv", uvOrig: "in.uv")
     }
 
     private static let compEpilogue = """
@@ -231,10 +242,7 @@ enum ShaderTranslator {
         }
 
         fragment float4 warp_fragment_dynamic(WarpVSOut in [[stage_in]],
-                                              texture2d<float> mainTex [[texture(0)]],
-                                              sampler mainSamp [[sampler(0)]],
-                                              constant ShaderUniforms &U [[buffer(0)]]) {
-            #define __getMain(uvArg) mainTex.sample(mainSamp, (uvArg))
+        """ + fragmentArgs + """
             float decay = U.timeFrame.w;
 
         """ + locals(uv: "in.uv", uvOrig: "in.uv_orig")
