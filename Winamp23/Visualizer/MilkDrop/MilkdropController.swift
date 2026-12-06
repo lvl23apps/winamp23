@@ -10,6 +10,7 @@
 
 import Foundation
 import AppKit
+import QuartzCore
 import Observation
 import UniformTypeIdentifiers
 
@@ -20,6 +21,11 @@ final class MilkdropController {
     private(set) var index = 0
     private(set) var current: MilkdropPreset
 
+    /// Cross-fade duration between presets (seconds).
+    var blendDuration: Double = 2.5
+    @ObservationIgnored private var blendFrom: MilkdropPreset?
+    @ObservationIgnored private var blendStart: CFTimeInterval = 0
+
     init() {
         current = MilkdropPreset(library.presets[0].milk)
     }
@@ -27,9 +33,19 @@ final class MilkdropController {
     var currentName: String { library.presets[index].name }
 
     func select(_ newIndex: Int) {
-        guard library.presets.indices.contains(newIndex) else { return }
+        guard library.presets.indices.contains(newIndex), newIndex != index else { return }
+        blendFrom = current
+        blendStart = CACurrentMediaTime()
         index = newIndex
         current = MilkdropPreset(library.presets[newIndex].milk)
+    }
+
+    /// The outgoing preset and 0...1 progress while a cross-fade is active.
+    func blend(at now: CFTimeInterval) -> (from: MilkdropPreset, progress: Double)? {
+        guard let from = blendFrom else { return nil }
+        let progress = (now - blendStart) / max(0.01, blendDuration)
+        if progress >= 1 { blendFrom = nil; return nil }
+        return (from, progress)
     }
 
     func next() { select((index + 1) % library.presets.count) }

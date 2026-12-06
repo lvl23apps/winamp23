@@ -23,6 +23,9 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
     private var wavePipeline: MTLRenderPipelineState!
     private var presentPipeline: MTLRenderPipelineState!
     private var blurPipeline: MTLRenderPipelineState!
+    private var blendPipeline: MTLRenderPipelineState!
+    /// Holds the outgoing preset's composite during a cross-fade.
+    private var blendTex: MTLTexture?
 
     // Down-sampled Gaussian blur levels of the frame (GetBlur1/2/3) + scratch
     // textures for the horizontal pass at each level.
@@ -151,6 +154,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         wavePipeline = pipeline("wave_vertex", "wave_fragment", accum, blend: true)
         presentPipeline = pipeline("fullscreen_vertex", "present_fragment", drawableFormat)
         blurPipeline = pipeline("fullscreen_vertex", "blur_fragment", accum)
+        blendPipeline = pipeline("fullscreen_vertex", "overlay_fragment", drawableFormat, blend: true)
     }
 
     /// Static triangle indices for the warp grid.
@@ -181,14 +185,24 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         makeTextures(width: Int(size.width), height: Int(size.height))
     }
 
+    private struct FrameInput {
+        var bass: Float = 0, mid: Float = 0, treb: Float = 0
+        var wave: [Float] = []
+        var preset: MilkdropPreset
+        var blendFrom: MilkdropPreset?
+        var blendProgress: Double = 0
+    }
+
     func draw(in view: MTKView) {
         // MTKView draws on the main thread, so reading the @MainActor player /
         // controller is safe.
-        let snapshot: (bass: Float, mid: Float, treb: Float, wave: [Float], preset: MilkdropPreset) =
-            MainActor.assumeIsolated {
-                (player.bass, player.mid, player.treb, player.visualizerWaveform, controller.current)
-            }
-        renderFrame(in: view, audio: snapshot)
+        let input: FrameInput = MainActor.assumeIsolated {
+            let blend = controller.blend(at: CACurrentMediaTime())
+            return FrameInput(bass: player.bass, mid: player.mid, treb: player.treb,
+                              wave: player.visualizerWaveform, preset: controller.current,
+                              blendFrom: blend?.from, blendProgress: blend?.progress ?? 0)
+        }
+        renderFrame(in: view, input: input)
     }
 
     // MARK: - Rendering
@@ -202,6 +216,13 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         feedback = [device.makeTexture(descriptor: desc), device.makeTexture(descriptor: desc)]
             .compactMap { $0 }
         currentIndex = 0
+
+        // Full-res texture (drawable format) holding the outgoing composite.
+        let blendDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: drawableFormat, width: width, height: height, mipmapped: false)
+        blendDesc.usage = [.renderTarget, .shaderRead]
+        blendDesc.storageMode = .private
+        blendTex = device.makeTexture(descriptor: blendDesc)
 
         // Blur levels at 1/2, 1/4, 1/8 resolution (+ scratch for the H pass).
         blur = []
@@ -255,8 +276,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         enc.setFragmentTexture(blur.count == 3 ? blur[2] : main, index: 3)
     }
 
-    private func renderFrame(in view: MTKView,
-                             audio: (bass: Float, mid: Float, treb: Float, wave: [Float], preset: MilkdropPreset)) {
+    private func renderFrame(in view: MTKView, input: FrameInput) {
         guard let meshPipeline, let wavePipeline, let presentPipeline,
               feedback.count == 2,
               let vertexBuffer = meshVertexBuffer, let indexBuffer = meshIndexBuffer,
@@ -267,11 +287,15 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         let dt = max(1.0 / 240.0, now - lastTime)
         lastTime = now
         let time = now - startTime
+        let fps = 1.0 / dt
         frameCount += 1
 
-        let preset = audio.preset
-        preset.updateFrame(time: time, frame: frameCount, fps: 1.0 / dt,
-                           bass: Double(audio.bass), mid: Double(audio.mid), treb: Double(audio.treb))
+        let preset = input.preset
+        preset.updateFrame(time: time, frame: frameCount, fps: fps,
+                           bass: Double(input.bass), mid: Double(input.mid), treb: Double(input.treb))
+        // Keep the outgoing preset's state current so its comp blend looks right.
+        input.blendFrom?.updateFrame(time: time, frame: frameCount, fps: fps,
+                                     bass: Double(input.bass), mid: Double(input.mid), treb: Double(input.treb))
         updateMesh(time: time, preset: preset, into: vertexBuffer)
 
         let previous = feedback[currentIndex]
@@ -292,8 +316,8 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
                 enc.setRenderPipelineState(warpShaderPipeline)
                 bindBlurTextures(enc, fallback: previous) // last frame's blur
                 enc.setFragmentSamplerState(compSampler, index: 0)
-                var uniforms = compUniforms(view: view, preset: preset, audio: audio,
-                                            time: time, fps: 1.0 / dt)
+                var uniforms = compUniforms(view: view, preset: preset, input: input,
+                                            time: time, fps: fps)
                 uniforms.withUnsafeBytes {
                     enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
                 }
@@ -312,10 +336,10 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         wavePass.colorAttachments[0].loadAction = .load
         wavePass.colorAttachments[0].storeAction = .store
         if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: wavePass),
-           let (buffer, count) = waveformVertices(audio.wave) {
+           let (buffer, count) = waveformVertices(input.wave) {
             enc.setRenderPipelineState(wavePipeline)
             enc.setVertexBuffer(buffer, offset: 0, index: 0)
-            var color = SIMD4<Float>(0.75 + audio.treb, 0.9, 1.0, 0.9)
+            var color = SIMD4<Float>(0.75 + input.treb, 0.9, 1.0, 0.9)
             enc.setFragmentBytes(&color, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             enc.drawPrimitives(type: .lineStrip, vertexStart: 0, vertexCount: count)
             enc.endEncoding()
@@ -324,34 +348,71 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         // Pass 2b: compute blur levels of the warped frame for GetBlur1/2/3.
         computeBlurs(from: target, commandBuffer: commandBuffer)
 
-        // Pass 3: composite to the drawable — the preset's comp shader if it
-        // translated/compiled, otherwise the built-in gamma present.
-        if let pass = view.currentRenderPassDescriptor,
+        // During a blend, render the outgoing preset's composite into blendTex
+        // first, so it can be faded over the new composite on the drawable.
+        let blending = input.blendFrom != nil && blendTex != nil
+        if blending, let from = input.blendFrom, let blendTex,
+           let pass = loadPass(texture: blendTex, clear: true) {
+            composite(preset: from, into: pass, target: target, view: view,
+                      input: input, time: time, fps: fps, commandBuffer: commandBuffer)
+        }
+
+        // Pass 3: composite the new preset to the drawable.
+        if let pass = view.currentRenderPassDescriptor {
+            composite(preset: preset, into: pass, target: target, view: view,
+                      input: input, time: time, fps: fps, commandBuffer: commandBuffer)
+        }
+
+        // Fade the outgoing composite over the new one.
+        if blending, let blendTex, let blendPipeline,
+           let pass = loadPass(texture: drawable.texture, clear: false),
            let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
-            if let compPipeline = compPipeline(for: preset), let compSampler {
-                enc.setRenderPipelineState(compPipeline)
-                enc.setFragmentTexture(target, index: 0)
-                bindBlurTextures(enc, fallback: target)
-                enc.setFragmentSamplerState(compSampler, index: 0)
-                var uniforms = compUniforms(view: view, preset: preset, audio: audio,
-                                            time: time, fps: 1.0 / dt)
-                uniforms.withUnsafeBytes {
-                    enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
-                }
-                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            } else {
-                enc.setRenderPipelineState(presentPipeline)
-                enc.setFragmentTexture(target, index: 0)
-                var gamma = Float(preset.gamma)
-                enc.setFragmentBytes(&gamma, length: MemoryLayout<Float>.stride, index: 0)
-                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            }
+            enc.setRenderPipelineState(blendPipeline)
+            enc.setFragmentTexture(blendTex, index: 0)
+            var alpha = Float(1 - input.blendProgress)
+            enc.setFragmentBytes(&alpha, length: MemoryLayout<Float>.stride, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             enc.endEncoding()
         }
 
         commandBuffer.present(drawable)
         commandBuffer.commit()
         currentIndex = 1 - currentIndex
+    }
+
+    /// Composites one preset (its comp shader, else the gamma present) into the
+    /// given render pass, sampling the warped `target` + blur levels.
+    private func composite(preset: MilkdropPreset, into pass: MTLRenderPassDescriptor,
+                           target: MTLTexture, view: MTKView, input: FrameInput,
+                           time: Double, fps: Double, commandBuffer: MTLCommandBuffer) {
+        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        if let compPipeline = compPipeline(for: preset), let compSampler {
+            enc.setRenderPipelineState(compPipeline)
+            enc.setFragmentTexture(target, index: 0)
+            bindBlurTextures(enc, fallback: target)
+            enc.setFragmentSamplerState(compSampler, index: 0)
+            var uniforms = compUniforms(view: view, preset: preset, input: input, time: time, fps: fps)
+            uniforms.withUnsafeBytes {
+                enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
+            }
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        } else {
+            enc.setRenderPipelineState(presentPipeline)
+            enc.setFragmentTexture(target, index: 0)
+            var gamma = Float(preset.gamma)
+            enc.setFragmentBytes(&gamma, length: MemoryLayout<Float>.stride, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+        enc.endEncoding()
+    }
+
+    private func loadPass(texture: MTLTexture, clear: Bool) -> MTLRenderPassDescriptor? {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = clear ? .clear : .load
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+        pass.colorAttachments[0].storeAction = .store
+        return pass
     }
 
     /// Computes each grid vertex's clip-space position (.xy) and warped source
@@ -377,8 +438,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
 
     /// Packs the composite-shader uniforms (13 float4s matching the MSL struct).
     private func compUniforms(view: MTKView, preset: MilkdropPreset,
-                              audio: (bass: Float, mid: Float, treb: Float, wave: [Float], preset: MilkdropPreset),
-                              time: Double, fps: Double) -> [SIMD4<Float>] {
+                              input: FrameInput, time: Double, fps: Double) -> [SIMD4<Float>] {
         let w = Float(view.drawableSize.width)
         let h = Float(view.drawableSize.height)
         let ax: Float = w > h ? w / h : 1
@@ -386,8 +446,8 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         let q = preset.qValues()
         var out: [SIMD4<Float>] = [
             SIMD4(Float(time), Float(fps), Float(frameCount), Float(preset.decay)),
-            SIMD4(audio.bass, audio.mid, audio.treb, 0),
-            SIMD4(audio.bass, audio.mid, audio.treb, 0), // no separate attack yet
+            SIMD4(input.bass, input.mid, input.treb, 0),
+            SIMD4(input.bass, input.mid, input.treb, 0), // no separate attack yet
             SIMD4(w, h, w == 0 ? 0 : 1 / w, h == 0 ? 0 : 1 / h),
             SIMD4(ax, ay, 1 / ax, 1 / ay),
         ]

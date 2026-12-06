@@ -97,6 +97,15 @@ fragment float4 blur_fragment(VSOut in [[stage_in]],
     return float4(c, 1.0);
 }
 
+// Overlay: draws a texture with a uniform alpha (used to cross-fade the
+// outgoing preset over the new one during a blend).
+fragment float4 overlay_fragment(VSOut in [[stage_in]],
+                                 texture2d<float> src [[texture(0)]],
+                                 constant float &alpha [[buffer(0)]]) {
+    constexpr sampler smp(address::clamp_to_edge, filter::linear);
+    return float4(src.sample(smp, in.uv).rgb, alpha);
+}
+
 // Present (composite): copy the accumulation texture to the drawable, applying
 // the preset's gamma as a brightness multiply.
 fragment float4 present_fragment(VSOut in [[stage_in]],
