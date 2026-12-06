@@ -41,7 +41,16 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
     // Warp grid resolution (vertices = (meshX+1) * (meshY+1)).
     private let meshX = 32
     private let meshY = 24
-    private var meshVertices: [SIMD4<Float>] = []
+    private struct MeshVertex {
+        var pos = SIMD2<Float>()     // clip space
+        var uv = SIMD2<Float>()      // warped source UV
+        var uvOrig = SIMD2<Float>()  // original screen UV
+    }
+    private var meshVertices: [MeshVertex] = []
+
+    /// Runtime-compiled warp pipelines, keyed by preset identity (nil = no warp
+    /// shader / failed → use the built-in mesh warp).
+    private var warpPipelineCache: [ObjectIdentifier: MTLRenderPipelineState?] = [:]
 
     private let startTime = CACurrentMediaTime()
     private var lastTime = CACurrentMediaTime()
@@ -90,6 +99,28 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         return pipeline
     }
 
+    /// Runtime-compiled warp pipeline for a preset, or nil to use the built-in
+    /// mesh warp.
+    private func warpPipeline(for preset: MilkdropPreset) -> MTLRenderPipelineState? {
+        let key = ObjectIdentifier(preset)
+        if let cached = warpPipelineCache[key] { return cached }
+        guard !preset.warpShaderSource.isEmpty else { warpPipelineCache[key] = .some(nil); return nil }
+
+        let source = ShaderTranslator.translateWarp(preset.warpShaderSource)
+        let pipeline: MTLRenderPipelineState? = {
+            guard let lib = try? device.makeLibrary(source: source, options: nil),
+                  let vfn = lib.makeFunction(name: "warp_vertex_dynamic"),
+                  let ffn = lib.makeFunction(name: "warp_fragment_dynamic") else { return nil }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vfn
+            desc.fragmentFunction = ffn
+            desc.colorAttachments[0].pixelFormat = .rgba16Float // accumulation target
+            return try? device.makeRenderPipelineState(descriptor: desc)
+        }()
+        warpPipelineCache[key] = .some(pipeline)
+        return pipeline
+    }
+
     var metalDevice: MTLDevice { device }
 
     private func buildPipelines(library: MTLLibrary, drawableFormat: MTLPixelFormat) {
@@ -132,8 +163,8 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         meshIndexBuffer = device.makeBuffer(bytes: indices,
                                             length: indices.count * MemoryLayout<UInt16>.stride,
                                             options: .storageModeShared)
-        meshVertices = Array(repeating: .zero, count: stride * (meshY + 1))
-        meshVertexBuffer = device.makeBuffer(length: meshVertices.count * MemoryLayout<SIMD4<Float>>.stride,
+        meshVertices = Array(repeating: MeshVertex(), count: stride * (meshY + 1))
+        meshVertexBuffer = device.makeBuffer(length: meshVertices.count * MemoryLayout<MeshVertex>.stride,
                                              options: .storageModeShared)
     }
 
@@ -189,17 +220,28 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         let target = feedback[1 - currentIndex]
         var decay = Float(preset.decay)
 
-        // Pass 1: warp the previous frame through the mesh into the target.
+        // Pass 1: warp the previous frame through the mesh into the target —
+        // the preset's warp shader if it compiled, otherwise the built-in mesh.
         let warpPass = MTLRenderPassDescriptor()
         warpPass.colorAttachments[0].texture = target
         warpPass.colorAttachments[0].loadAction = .clear
         warpPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
         warpPass.colorAttachments[0].storeAction = .store
         if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: warpPass) {
-            enc.setRenderPipelineState(meshPipeline)
             enc.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
             enc.setFragmentTexture(previous, index: 0)
-            enc.setFragmentBytes(&decay, length: MemoryLayout<Float>.stride, index: 0)
+            if let warpShaderPipeline = warpPipeline(for: preset), let compSampler {
+                enc.setRenderPipelineState(warpShaderPipeline)
+                enc.setFragmentSamplerState(compSampler, index: 0)
+                var uniforms = compUniforms(view: view, preset: preset, audio: audio,
+                                            time: time, fps: 1.0 / dt)
+                uniforms.withUnsafeBytes {
+                    enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
+                }
+            } else {
+                enc.setRenderPipelineState(meshPipeline)
+                enc.setFragmentBytes(&decay, length: MemoryLayout<Float>.stride, index: 0)
+            }
             enc.drawIndexedPrimitives(type: .triangle, indexCount: meshIndexCount,
                                       indexType: .uint16, indexBuffer: indexBuffer, indexBufferOffset: 0)
             enc.endEncoding()
@@ -260,11 +302,14 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
                 let (u, v) = preset.sourceUV(x: x, y: y, time: time)
                 let clipX = Float(x * 2 - 1)
                 let clipY = Float(1 - y * 2) // y = 0 is the top row
-                meshVertices[gy * stride + gx] = SIMD4<Float>(clipX, clipY, Float(u), Float(v))
+                meshVertices[gy * stride + gx] = MeshVertex(
+                    pos: SIMD2<Float>(clipX, clipY),
+                    uv: SIMD2<Float>(Float(u), Float(v)),
+                    uvOrig: SIMD2<Float>(Float(x), Float(y)))
             }
         }
         buffer.contents().copyMemory(from: meshVertices,
-                                     byteCount: meshVertices.count * MemoryLayout<SIMD4<Float>>.stride)
+                                     byteCount: meshVertices.count * MemoryLayout<MeshVertex>.stride)
     }
 
     /// Packs the composite-shader uniforms (13 float4s matching the MSL struct).
@@ -277,7 +322,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         let ay: Float = h > w ? h / w : 1
         let q = preset.qValues()
         var out: [SIMD4<Float>] = [
-            SIMD4(Float(time), Float(fps), Float(frameCount), 0),
+            SIMD4(Float(time), Float(fps), Float(frameCount), Float(preset.decay)),
             SIMD4(audio.bass, audio.mid, audio.treb, 0),
             SIMD4(audio.bass, audio.mid, audio.treb, 0), // no separate attack yet
             SIMD4(w, h, w == 0 ? 0 : 1 / w, h == 0 ? 0 : 1 / h),

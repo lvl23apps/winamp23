@@ -52,15 +52,17 @@ fragment float4 warp_fragment(VSOut in [[stage_in]],
     return previous.sample(smp, uv) * u.decay;
 }
 
-// Warp mesh: each vertex carries its clip-space position in .xy and the source
-// UV (where to sample the previous frame) in .zw. The warp grid is computed on
-// the CPU from the preset's per_pixel equations.
-vertex VSOut mesh_warp_vertex(const device float4 *verts [[buffer(0)]],
+// Warp mesh: each vertex carries its clip-space position, the warped source UV
+// (where to sample the previous frame), and the original screen UV. The warp
+// grid is computed on the CPU from the preset's per_pixel equations.
+struct MeshVertexIn { float2 pos; float2 uv; float2 uv_orig; };
+
+vertex VSOut mesh_warp_vertex(const device MeshVertexIn *verts [[buffer(0)]],
                               uint vid [[vertex_id]]) {
-    float4 v = verts[vid];
+    MeshVertexIn v = verts[vid];
     VSOut out;
-    out.position = float4(v.xy, 0, 1);
-    out.uv = v.zw;
+    out.position = float4(v.pos, 0, 1);
+    out.uv = v.uv;
     return out;
 }
 

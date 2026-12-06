@@ -64,4 +64,20 @@ struct ShaderTranslatorTests {
             #expect(library.makeFunction(name: "comp_fragment_dynamic") != nil)
         }
     }
+
+    private let warpBodies = [
+        "shader_body { ret = tex2D(sampler_main, uv).xyz; }",
+        "shader_body { float2 p = uv_orig; p += 0.01 * float2(sin(time + uv.y*10.0), cos(time + uv.x*10.0)); ret = GetMain(p).xyz; }",
+        "shader_body { ret = GetMain(uv).xyz * (0.98 + 0.02*bass) + 0.01*rad; }",
+    ]
+
+    @Test func generatedWarpMSLCompiles() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return } // no GPU: skip
+        for body in warpBodies {
+            let msl = ShaderTranslator.translateWarp(body)
+            let library = try device.makeLibrary(source: msl, options: nil)
+            #expect(library.makeFunction(name: "warp_vertex_dynamic") != nil)
+            #expect(library.makeFunction(name: "warp_fragment_dynamic") != nil)
+        }
+    }
 }

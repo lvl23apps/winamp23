@@ -3,23 +3,28 @@
 //  Winamp23
 //
 //  Translates MilkDrop 2 "v2" preset shaders (HLSL) into Metal Shading Language
-//  that can be compiled at runtime. HLSL and MSL share most syntax, so this is
-//  a focused source rewrite: extract the `shader_body` block, map the handful of
-//  differing intrinsics/sampler calls, and wrap it in a fragment function with a
-//  prelude that declares all the MilkDrop built-in variables.
+//  compiled at runtime. HLSL and MSL share most syntax, so this is a focused
+//  source rewrite: extract the `shader_body` block, map the handful of differing
+//  intrinsics/sampler calls, and wrap it in a fragment function (plus a matching
+//  vertex) with a prelude declaring the MilkDrop built-in variables.
 //
-//  This is intentionally a pragmatic subset (enough for many composite shaders),
-//  not a full HLSL front end. Presets that use constructs we don't cover simply
-//  fail to compile and the renderer falls back to its non-shader path.
+//  - comp shader → full-screen composite (`comp_*_dynamic`), output saturate(ret).
+//  - warp shader → the feedback warp mesh fragment (`warp_*_dynamic`); it has the
+//    interpolated warped `uv` and original `uv_orig`, and output is ret * decay.
+//
+//  This is a pragmatic subset, not a full HLSL front end. Presets using
+//  constructs we don't cover fail to compile and the renderer falls back.
 //
 
 import Foundation
 
 enum ShaderTranslator {
-    /// Full MSL source for a composite shader, with the fragment entry point
-    /// named `comp_fragment_dynamic`.
     static func translateComp(_ hlsl: String) -> String {
         compPrelude + rewrite(extractShaderBody(hlsl)) + compEpilogue
+    }
+
+    static func translateWarp(_ hlsl: String) -> String {
+        warpPrelude + rewrite(extractShaderBody(hlsl)) + warpEpilogue
     }
 
     // MARK: - Body extraction
@@ -54,7 +59,6 @@ enum ShaderTranslator {
 
     // MARK: - Rewrite
 
-    /// Identifier renames (HLSL intrinsic/macro → MSL).
     private static let identifierMap: [String: String] = [
         "GetMain": "__getMain", "GetPixel": "__getMain",
         "GetBlur1": "__getMain", "GetBlur2": "__getMain", "GetBlur3": "__getMain",
@@ -74,8 +78,7 @@ enum ShaderTranslator {
         while i < chars.count {
             let c = chars[i]
 
-            // Strip comments and stray backticks (a .milk shader-block artifact).
-            if c == "`" { i += 1; continue }
+            if c == "`" { i += 1; continue } // .milk shader-block artifact
             if c == "/", i + 1 < chars.count, chars[i + 1] == "/" {
                 while i < chars.count, chars[i] != "\n" { i += 1 }
                 continue
@@ -92,7 +95,6 @@ enum ShaderTranslator {
                 while j < chars.count, chars[j].isLetter || chars[j].isNumber || chars[j] == "_" { j += 1 }
                 let ident = String(chars[i..<j])
 
-                // tex2D(sampler, uv) -> __getMain(uv): drop the sampler argument.
                 if ident == "tex2D" || ident == "tex2Dbias",
                    let afterCall = matchTexSampler(chars, from: j) {
                     out += "__getMain("
@@ -110,8 +112,6 @@ enum ShaderTranslator {
         return out
     }
 
-    /// Given the index just after a `tex2D` identifier, matches `( <sampler> ,`
-    /// and returns the index just past the comma, or nil if it doesn't match.
     private static func matchTexSampler(_ chars: [Character], from start: Int) -> Int? {
         var i = skipSpaces(chars, start)
         guard i < chars.count, chars[i] == "(" else { return nil }
@@ -129,17 +129,18 @@ enum ShaderTranslator {
         return i
     }
 
-    // MARK: - MSL prelude / epilogue
+    // MARK: - Shared MSL building blocks
 
-    private static let compPrelude = """
+    /// Common header: intrinsics macro + the uniform block (all float4 so the
+    /// Swift upload matches MSL alignment exactly). timeFrame.w carries decay.
+    private static let header = """
     #include <metal_stdlib>
     using namespace metal;
 
     #define __mul(a, b) ((a) * (b))
 
-    // All float4 so the Swift upload matches MSL alignment exactly.
-    struct CompUniforms {
-        float4 timeFrame; // time, fps, frame, _
+    struct ShaderUniforms {
+        float4 timeFrame; // time, fps, frame, decay
         float4 audio;     // bass, mid, treb, _
         float4 audioAtt;  // bass_att, mid_att, treb_att, _
         float4 texsize;   // w, h, 1/w, 1/h
@@ -147,57 +148,102 @@ enum ShaderTranslator {
         float4 q[8];      // q1..q32
     };
 
-    struct CompVSOut {
-        float4 position [[position]];
-        float2 uv;
-    };
-
-    vertex CompVSOut comp_vertex_dynamic(uint vid [[vertex_id]]) {
-        float2 corners[4] = { float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };
-        float2 p = corners[vid];
-        CompVSOut o;
-        o.position = float4(p, 0, 1);
-        o.uv = float2((p.x + 1) * 0.5, 1.0 - (p.y + 1) * 0.5);
-        return o;
-    }
-
-    fragment float4 comp_fragment_dynamic(CompVSOut in [[stage_in]],
-                                          texture2d<float> mainTex [[texture(0)]],
-                                          sampler mainSamp [[sampler(0)]],
-                                          constant CompUniforms &U [[buffer(0)]]) {
-        #define __getMain(uvArg) mainTex.sample(mainSamp, (uvArg))
-
-        float2 uv = in.uv;
-        float2 uv_orig = in.uv;
-        float rad = length(uv - float2(0.5)) * 2.0;
-        float ang = atan2(uv.y - 0.5, uv.x - 0.5);
-
-        float time = U.timeFrame.x, fps = U.timeFrame.y, frame = U.timeFrame.z;
-        float bass = U.audio.x, mid = U.audio.y, treb = U.audio.z;
-        float bass_att = U.audioAtt.x, mid_att = U.audioAtt.y, treb_att = U.audioAtt.z;
-        float4 texsize = U.texsize;
-        float4 aspect = U.aspect;
-        float q1 = U.q[0].x, q2 = U.q[0].y, q3 = U.q[0].z, q4 = U.q[0].w;
-        float q5 = U.q[1].x, q6 = U.q[1].y, q7 = U.q[1].z, q8 = U.q[1].w;
-        float q9 = U.q[2].x, q10 = U.q[2].y, q11 = U.q[2].z, q12 = U.q[2].w;
-        float q13 = U.q[3].x, q14 = U.q[3].y, q15 = U.q[3].z, q16 = U.q[3].w;
-        float q17 = U.q[4].x, q18 = U.q[4].y, q19 = U.q[4].z, q20 = U.q[4].w;
-        float q21 = U.q[5].x, q22 = U.q[5].y, q23 = U.q[5].z, q24 = U.q[5].w;
-        float q25 = U.q[6].x, q26 = U.q[6].y, q27 = U.q[6].z, q28 = U.q[6].w;
-        float q29 = U.q[7].x, q30 = U.q[7].y, q31 = U.q[7].z, q32 = U.q[7].w;
-        float3 hue_shader = float3(1.0);
-        float4 rand_frame = float4(0.5);
-        float4 rand_preset = float4(0.5);
-        float3 ret = float3(0.0);
-
-        // ---- translated shader_body ----
+    struct MeshVertex { float2 pos; float2 uv; float2 uv_orig; };
 
     """
+
+    /// Declares the MilkDrop built-in locals. `uv` / `uvOrig` are the in-struct
+    /// member expressions for this stage.
+    private static func locals(uv: String, uvOrig: String) -> String {
+        """
+            float2 uv = \(uv);
+            float2 uv_orig = \(uvOrig);
+            float rad = length(uv_orig - float2(0.5)) * 2.0;
+            float ang = atan2(uv_orig.y - 0.5, uv_orig.x - 0.5);
+            float time = U.timeFrame.x, fps = U.timeFrame.y, frame = U.timeFrame.z;
+            float bass = U.audio.x, mid = U.audio.y, treb = U.audio.z;
+            float bass_att = U.audioAtt.x, mid_att = U.audioAtt.y, treb_att = U.audioAtt.z;
+            float4 texsize = U.texsize;
+            float4 aspect = U.aspect;
+            float q1 = U.q[0].x, q2 = U.q[0].y, q3 = U.q[0].z, q4 = U.q[0].w;
+            float q5 = U.q[1].x, q6 = U.q[1].y, q7 = U.q[1].z, q8 = U.q[1].w;
+            float q9 = U.q[2].x, q10 = U.q[2].y, q11 = U.q[2].z, q12 = U.q[2].w;
+            float q13 = U.q[3].x, q14 = U.q[3].y, q15 = U.q[3].z, q16 = U.q[3].w;
+            float q17 = U.q[4].x, q18 = U.q[4].y, q19 = U.q[4].z, q20 = U.q[4].w;
+            float q21 = U.q[5].x, q22 = U.q[5].y, q23 = U.q[5].z, q24 = U.q[5].w;
+            float q25 = U.q[6].x, q26 = U.q[6].y, q27 = U.q[6].z, q28 = U.q[6].w;
+            float q29 = U.q[7].x, q30 = U.q[7].y, q31 = U.q[7].z, q32 = U.q[7].w;
+            float3 hue_shader = float3(1.0);
+            float4 rand_frame = float4(0.5);
+            float4 rand_preset = float4(0.5);
+            float3 ret = float3(0.0);
+
+            // ---- translated shader_body ----
+
+        """
+    }
+
+    // MARK: - Comp
+
+    private static var compPrelude: String {
+        header + """
+        struct CompVSOut { float4 position [[position]]; float2 uv; };
+
+        vertex CompVSOut comp_vertex_dynamic(uint vid [[vertex_id]]) {
+            float2 corners[4] = { float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };
+            float2 p = corners[vid];
+            CompVSOut o;
+            o.position = float4(p, 0, 1);
+            o.uv = float2((p.x + 1) * 0.5, 1.0 - (p.y + 1) * 0.5);
+            return o;
+        }
+
+        fragment float4 comp_fragment_dynamic(CompVSOut in [[stage_in]],
+                                              texture2d<float> mainTex [[texture(0)]],
+                                              sampler mainSamp [[sampler(0)]],
+                                              constant ShaderUniforms &U [[buffer(0)]]) {
+            #define __getMain(uvArg) mainTex.sample(mainSamp, (uvArg))
+
+        """ + locals(uv: "in.uv", uvOrig: "in.uv")
+    }
 
     private static let compEpilogue = """
 
         // ---- end shader_body ----
         return float4(saturate(ret), 1.0);
+    }
+    """
+
+    // MARK: - Warp
+
+    private static var warpPrelude: String {
+        header + """
+        struct WarpVSOut { float4 position [[position]]; float2 uv; float2 uv_orig; };
+
+        vertex WarpVSOut warp_vertex_dynamic(const device MeshVertex *verts [[buffer(0)]],
+                                             uint vid [[vertex_id]]) {
+            MeshVertex v = verts[vid];
+            WarpVSOut o;
+            o.position = float4(v.pos, 0, 1);
+            o.uv = v.uv;
+            o.uv_orig = v.uv_orig;
+            return o;
+        }
+
+        fragment float4 warp_fragment_dynamic(WarpVSOut in [[stage_in]],
+                                              texture2d<float> mainTex [[texture(0)]],
+                                              sampler mainSamp [[sampler(0)]],
+                                              constant ShaderUniforms &U [[buffer(0)]]) {
+            #define __getMain(uvArg) mainTex.sample(mainSamp, (uvArg))
+            float decay = U.timeFrame.w;
+
+        """ + locals(uv: "in.uv", uvOrig: "in.uv_orig")
+    }
+
+    private static let warpEpilogue = """
+
+        // ---- end shader_body ----
+        return float4(ret * decay, 1.0);
     }
     """
 }
