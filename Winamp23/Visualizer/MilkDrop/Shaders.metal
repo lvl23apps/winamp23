@@ -107,12 +107,13 @@ fragment float4 overlay_fragment(VSOut in [[stage_in]],
 }
 
 // Present (composite): copy the accumulation texture to the drawable, applying
-// the preset's gamma as a brightness multiply.
+// the preset's gamma (brightness multiply) and the user color tint.
+// gammaTint = (gamma, tintR, tintG, tintB).
 fragment float4 present_fragment(VSOut in [[stage_in]],
                                  texture2d<float> source [[texture(0)]],
-                                 constant float &gamma [[buffer(0)]]) {
+                                 constant float4 &gammaTint [[buffer(0)]]) {
     constexpr sampler smp(address::clamp_to_edge, filter::linear);
     float4 c = source.sample(smp, in.uv);
-    c.rgb = min(c.rgb * gamma, 1.0);
+    c.rgb = min(c.rgb * gammaTint.x, 1.0) * gammaTint.yzw;
     return c;
 }

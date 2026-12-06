@@ -59,6 +59,9 @@ final class WindowManager {
         guard let player else { return }
         let controller = MilkdropController()
         milkdropController = controller
+
+        // A standard resizable window: fits the Metal view cleanly and supports
+        // native full screen (green zoom button).
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 640, height: 480),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -66,17 +69,19 @@ final class WindowManager {
             defer: false
         )
         window.title = "Winamp23 — MilkDrop"
-        window.contentView = NSHostingView(rootView: MilkdropView(player: player, controller: controller))
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.contentView = NSHostingView(rootView: MilkdropContainer(player: player, controller: controller))
         window.isReleasedWhenClosed = false
         window.center()
         milkdropWindow = window
 
-        // A titlebar close should reset our open state.
+        // Closing via the titlebar resets our open state.
         milkdropCloseObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.milkdropOpen = false
                     self?.milkdropWindow = nil
+                    self?.milkdropController = nil
                 }
             }
 
@@ -174,15 +179,15 @@ final class WindowManager {
     /// Positions a newly opened window flush beneath the lowest window already
     /// open in the stack (main + any open secondary), left-aligned to it, so
     /// windows never overlap and appear under whatever is already showing.
-    private func stackBelowLowest(_ window: NSWindow, size logicalSize: CGSize) {
-        let scale = skin?.scale ?? 1
+    private func stackBelowLowest(_ window: NSWindow, size logicalSize: CGSize, scaled: Bool = true) {
+        let scale = scaled ? (skin?.scale ?? 1) : 1
         let size = CGSize(width: logicalSize.width * scale, height: logicalSize.height * scale)
         guard let main = mainWindow else {
             window.setFrame(NSRect(origin: .zero, size: size), display: false)
             window.center()
             return
         }
-        let open = [main, equalizerWindow, playlistWindow].compactMap { $0 }.filter { $0 != window }
+        let open = [main, equalizerWindow, playlistWindow, milkdropWindow].compactMap { $0 }.filter { $0 != window }
         let anchor = open.min(by: { $0.frame.minY < $1.frame.minY }) ?? main
         let origin = NSPoint(x: anchor.frame.minX, y: anchor.frame.minY - size.height)
         window.setFrame(NSRect(origin: origin, size: size), display: true)

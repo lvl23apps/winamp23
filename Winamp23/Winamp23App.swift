@@ -32,6 +32,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSLog("Winamp23: applicationDidFinishLaunching, skin loaded = %@", skin.skin != nil ? "yes" : "no")
         NSApp.setActivationPolicy(.regular)
 
+        // Connect the GPU now (before any audio plays) so first use of the
+        // MilkDrop window doesn't trigger a connection that can click CoreAudio.
+        DispatchQueue.global(qos: .userInitiated).async { VisualizerMetal.prewarm() }
+
         let root = MainWindow()
             .environment(skin)
             .environment(player)

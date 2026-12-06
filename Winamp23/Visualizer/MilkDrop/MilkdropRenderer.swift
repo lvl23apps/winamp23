@@ -13,6 +13,43 @@ import MetalKit
 import QuartzCore
 import simd
 
+/// Shared Metal device + queue. The GPU "connects" on the first command
+/// submission, which — if it happens when the MilkDrop window first opens during
+/// playback — can glitch CoreAudio. `prewarm()` forces that connection (and the
+/// shader/PSO compilation) at launch, before any audio is playing.
+enum VisualizerMetal {
+    static let device: MTLDevice? = MTLCreateSystemDefaultDevice()
+    static let commandQueue: MTLCommandQueue? = device?.makeCommandQueue()
+
+    static func prewarm() {
+        guard let device, let commandQueue else { return }
+
+        // Warm shader + pipeline-state compilation.
+        if let library = device.makeDefaultLibrary() {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = library.makeFunction(name: "fullscreen_vertex")
+            desc.fragmentFunction = library.makeFunction(name: "blur_fragment")
+            desc.colorAttachments[0].pixelFormat = .rgba16Float
+            _ = try? device.makeRenderPipelineState(descriptor: desc)
+        }
+
+        // Force the GPU connection with a real (tiny) command submission.
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: 16, height: 16, mipmapped: false)
+        texDesc.usage = [.renderTarget]
+        guard let texture = device.makeTexture(descriptor: texDesc),
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+        commandBuffer.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+    }
+}
+
 final class MilkdropRenderer: NSObject, MTKViewDelegate {
     private let player: AudioPlayer
     private let controller: MilkdropController
@@ -66,7 +103,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
     private var frameCount = 0
 
     init?(player: AudioPlayer, controller: MilkdropController, pixelFormat: MTLPixelFormat) {
-        guard let device = MTLCreateSystemDefaultDevice(),
+        guard let device = VisualizerMetal.device,
               let queue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary() else { return nil }
         self.player = player
@@ -191,6 +228,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         var preset: MilkdropPreset
         var blendFrom: MilkdropPreset?
         var blendProgress: Double = 0
+        var tint = SIMD3<Float>(1, 1, 1)
     }
 
     func draw(in view: MTKView) {
@@ -200,7 +238,8 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
             let blend = controller.blend(at: CACurrentMediaTime())
             return FrameInput(bass: player.bass, mid: player.mid, treb: player.treb,
                               wave: player.visualizerWaveform, preset: controller.current,
-                              blendFrom: blend?.from, blendProgress: blend?.progress ?? 0)
+                              blendFrom: blend?.from, blendProgress: blend?.progress ?? 0,
+                              tint: controller.tintRGB())
         }
         renderFrame(in: view, input: input)
     }
@@ -301,6 +340,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         let previous = feedback[currentIndex]
         let target = feedback[1 - currentIndex]
         var decay = Float(preset.decay)
+        let wave = waveformVertices(input.wave) // built once, used by both wave passes
 
         // Pass 1: warp the previous frame through the mesh into the target —
         // the preset's warp shader if it compiled, otherwise the built-in mesh.
@@ -336,7 +376,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         wavePass.colorAttachments[0].loadAction = .load
         wavePass.colorAttachments[0].storeAction = .store
         if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: wavePass),
-           let (buffer, count) = waveformVertices(input.wave) {
+           let (buffer, count) = wave {
             enc.setRenderPipelineState(wavePipeline)
             enc.setVertexBuffer(buffer, offset: 0, index: 0)
             var color = SIMD4<Float>(0.75 + input.treb, 0.9, 1.0, 0.9)
@@ -399,8 +439,9 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
         } else {
             enc.setRenderPipelineState(presentPipeline)
             enc.setFragmentTexture(target, index: 0)
-            var gamma = Float(preset.gamma)
-            enc.setFragmentBytes(&gamma, length: MemoryLayout<Float>.stride, index: 0)
+            let t = liftedTint(input.tint)
+            var gammaTint = SIMD4<Float>(Float(preset.gamma), t.x, t.y, t.z)
+            enc.setFragmentBytes(&gammaTint, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
         enc.endEncoding()
@@ -436,7 +477,16 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
                                      byteCount: meshVertices.count * MemoryLayout<MeshVertex>.stride)
     }
 
-    /// Packs the composite-shader uniforms (13 float4s matching the MSL struct).
+    /// Gives the tint a luminance-aware floor: dark colors stay dark but never
+    /// crush to pure black, so the bright warped waveform still separates from
+    /// the background. Bright/saturated tints are left essentially untouched.
+    private func liftedTint(_ t: SIMD3<Float>) -> SIMD3<Float> {
+        let luminance = 0.3 * t.x + 0.59 * t.y + 0.11 * t.z
+        let floor = (1 - luminance) * 0.18
+        return SIMD3<Float>(max(t.x, floor), max(t.y, floor), max(t.z, floor))
+    }
+
+    /// Packs the composite-shader uniforms (14 float4s matching the MSL struct).
     private func compUniforms(view: MTKView, preset: MilkdropPreset,
                               input: FrameInput, time: Double, fps: Double) -> [SIMD4<Float>] {
         let w = Float(view.drawableSize.width)
@@ -450,6 +500,7 @@ final class MilkdropRenderer: NSObject, MTKViewDelegate {
             SIMD4(input.bass, input.mid, input.treb, 0), // no separate attack yet
             SIMD4(w, h, w == 0 ? 0 : 1 / w, h == 0 ? 0 : 1 / h),
             SIMD4(ax, ay, 1 / ax, 1 / ay),
+            { let t = liftedTint(input.tint); return SIMD4(t.x, t.y, t.z, 1) }(),
         ]
         for i in 0..<8 {
             out.append(SIMD4(q[i * 4], q[i * 4 + 1], q[i * 4 + 2], q[i * 4 + 3]))

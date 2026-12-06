@@ -145,6 +145,7 @@ enum ShaderTranslator {
         float4 audioAtt;  // bass_att, mid_att, treb_att, _
         float4 texsize;   // w, h, 1/w, 1/h
         float4 aspect;    // aspect_x, aspect_y, 1/aspect_x, 1/aspect_y
+        float4 tint;      // user color tint (rgb)
         float4 q[8];      // q1..q32
     };
 
@@ -221,7 +222,7 @@ enum ShaderTranslator {
     private static let compEpilogue = """
 
         // ---- end shader_body ----
-        return float4(saturate(ret), 1.0);
+        return float4(saturate(ret) * U.tint.rgb, 1.0);
     }
     """
 
